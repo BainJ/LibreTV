@@ -41,6 +41,7 @@ import {
   db,
 } from '@/lib/db';
 import { cn, formatTime } from '@/lib/utils';
+import { copyToClipboard } from '@/lib/clipboard';
 
 /**
  * 播放页（唯一入口，替代旧版 watch.html → player.html 跳转链）。
@@ -69,6 +70,8 @@ function WatchContent() {
   const indexParam = parseInt(searchParams.get('index') || '0', 10) || 0;
 
   const [reversed, setReversed] = useState(false);
+  const [lineIndex, setLineIndex] = useState(0);
+  const [qualityIndex, setQualityIndex] = useState(0);
   const [switchOpen, setSwitchOpen] = useState(false);
   const [skipPanelOpen, setSkipPanelOpen] = useState(false);
   // 播放器对外暴露的精确时间读取接口（「记录当前」用），随播放器卸载置空
@@ -118,10 +121,29 @@ function WatchContent() {
     staleTime: 5 * 60_000,
   });
 
-  const episodes = useMemo(() => detailQuery.data?.episodes ?? [], [detailQuery.data]);
+  const playLines = useMemo(() => detailQuery.data?.playLines ?? [], [detailQuery.data]);
+  const safeLineIndex = playLines.length > 0 ? Math.min(Math.max(lineIndex, 0), playLines.length - 1) : 0;
+  const activeLine = playLines[safeLineIndex];
+
+  const episodes = useMemo(() => {
+    if (activeLine) return activeLine.episodes;
+    return detailQuery.data?.episodes ?? [];
+  }, [activeLine, detailQuery.data]);
+
+  const episodeTitles = useMemo(() => {
+    if (activeLine?.episodeTitles) return activeLine.episodeTitles;
+    return detailQuery.data?.episodeTitles ?? [];
+  }, [activeLine, detailQuery.data]);
+
   const videoTitle = titleParam || detailQuery.data?.videoInfo?.title || '未知视频';
 
-  // 当前播放地址：优先取剧集列表中的当前集，其次直连 URL 参数
+  // 切影片/切源时重置线路与画质选择
+  useEffect(() => {
+    setLineIndex(0);
+    setQualityIndex(0);
+  }, [sourceKey, vodId]);
+
+  // 当前播放引用：优先取剧集列表中的当前集，其次直连 URL 参数
   const currentUrl = useMemo(() => {
     if (episodes.length > 0) {
       const idx = Math.min(Math.max(indexParam, 0), episodes.length - 1);
@@ -129,6 +151,44 @@ function WatchContent() {
     }
     return directUrl;
   }, [episodes, indexParam, directUrl]);
+
+  const isT4Play = currentUrl.startsWith('t4play://');
+
+  // T4 二次解析：将 t4play:// 占位串解析为真实可播 URL 与多画质列表
+  const t4PlayQuery = useQuery({
+    queryKey: ['t4-play', currentUrl],
+    queryFn: ({ signal }) => api.t4Play(currentUrl, signal),
+    enabled: Boolean(verified && isT4Play),
+    staleTime: 10 * 60_000,
+    retry: 1,
+  });
+
+  useEffect(() => {
+    setQualityIndex(0);
+  }, [currentUrl]);
+
+  const t4Qualities = useMemo(() => t4PlayQuery.data?.qualities ?? [], [t4PlayQuery.data]);
+
+  const resolvedPlayUrl = useMemo(() => {
+    if (!currentUrl) return '';
+    if (!isT4Play) return currentUrl;
+    if (!t4PlayQuery.data) return '';
+    if (t4Qualities.length > 0) {
+      const idx = Math.min(Math.max(qualityIndex, 0), t4Qualities.length - 1);
+      return t4Qualities[idx]?.url || t4PlayQuery.data.url;
+    }
+    return t4PlayQuery.data.url;
+  }, [currentUrl, isT4Play, t4PlayQuery.data, t4Qualities, qualityIndex]);
+
+  // 外部播放器（IINA）和「复制地址」使用的完整绝对 URL
+  const externalPlayUrl = useMemo(() => {
+    if (!resolvedPlayUrl) return '';
+    if (/^https?:\/\//i.test(resolvedPlayUrl)) return resolvedPlayUrl;
+    if (typeof window !== 'undefined') {
+      return new URL(resolvedPlayUrl, window.location.origin).href;
+    }
+    return resolvedPlayUrl;
+  }, [resolvedPlayUrl]);
 
   const currentIndex = useMemo(() => {
     if (episodes.length > 0) return Math.min(Math.max(indexParam, 0), episodes.length - 1);
@@ -302,9 +362,9 @@ function WatchContent() {
             <button
               className="btn-ghost btn-sm"
               onClick={() => {
-                if (!currentUrl) return;
+                if (!resolvedPlayUrl) return;
                 enqueueDownload({
-                  url: currentUrl,
+                  url: resolvedPlayUrl,
                   // 多集才带集数后缀；单集影片（含电影）文件名就是纯标题
                   title: `${videoTitle}${episodes.length > 1 ? ` 第${currentIndex + 1}集` : ''}`,
                   format: 'MP4',
@@ -329,9 +389,9 @@ function WatchContent() {
         <div className="grid grid-cols-1 lg:grid-cols-[1fr_300px] gap-4">
           <div>
             <div ref={playerFrameRef} className="aspect-video bg-black rounded-lg overflow-hidden">
-              {currentUrl ? (
+              {resolvedPlayUrl ? (
                 <PlayerShell
-                  url={currentUrl}
+                  url={resolvedPlayUrl}
                   title={videoTitle}
                   adFilter={store.adFilter}
                   autoplayNext={store.autoplayNext}
@@ -343,9 +403,9 @@ function WatchContent() {
                   onPendingStart={setPendingStart}
                   onPlayerApi={(api) => { playerApiRef.current = api; }}
                   onRecordSegment={handleRecordSegment}
-                  episodeKey={`${sourceKey}:${vodId}:${currentIndex}`}
+                  episodeKey={`${sourceKey}:${vodId}:${safeLineIndex}:${currentIndex}:${qualityIndex}`}
                   nextUrl={currentIndex + 1 < episodes.length ? episodes[currentIndex + 1] : undefined}
-                  nextEpisodeKey={currentIndex + 1 < episodes.length ? `${sourceKey}:${vodId}:${currentIndex + 1}` : undefined}
+                  nextEpisodeKey={currentIndex + 1 < episodes.length ? `${sourceKey}:${vodId}:${safeLineIndex}:${currentIndex + 1}` : undefined}
                   getRestorePosition={getRestorePosition}
                   onTimeUpdate={handleProgress}
                   onPause={handleProgress}
@@ -363,9 +423,24 @@ function WatchContent() {
                   }}
                 />
               ) : (
-                <div className="w-full h-full flex items-center justify-center">
-                  {detailQuery.isLoading ? (
-                    <Spinner size="lg" />
+                <div className="w-full h-full flex flex-col items-center justify-center gap-2 px-4 text-center">
+                  {detailQuery.isLoading || (isT4Play && t4PlayQuery.isLoading) ? (
+                    <>
+                      <Spinner size="lg" />
+                      {isT4Play && <p className="text-faint text-xs">正在解析 T4 播放地址...</p>}
+                    </>
+                  ) : isT4Play && t4PlayQuery.isError ? (
+                    <>
+                      <p className="text-faint text-sm">
+                        {t4PlayQuery.error instanceof Error ? t4PlayQuery.error.message : '播放地址解析失败'}
+                      </p>
+                      <button
+                        className="btn-ghost btn-sm"
+                        onClick={() => { void t4PlayQuery.refetch(); }}
+                      >
+                        重新解析
+                      </button>
+                    </>
                   ) : (
                     <p className="text-faint text-sm">
                       {detailQuery.isError ? '视频加载失败，请尝试其他资源' : '无可用播放地址'}
@@ -374,6 +449,28 @@ function WatchContent() {
                 </div>
               )}
             </div>
+
+            {/* T4 多画质切换栏（仅在存在多个画质档位时展示） */}
+            {t4Qualities.length > 1 && (
+              <div className="flex flex-wrap items-center gap-1.5 mt-2.5">
+                <span className="text-xs text-faint mr-1">画质：</span>
+                {t4Qualities.map((q, i) => (
+                  <button
+                    key={`${q.label}-${i}`}
+                    className={cn(
+                      'btn btn-sm !py-1 !px-2.5 text-xs',
+                      i === Math.min(qualityIndex, t4Qualities.length - 1) ? 'episode-active' : 'btn-ghost'
+                    )}
+                    onClick={() => setQualityIndex(i)}
+                  >
+                    {q.label}
+                  </button>
+                ))}
+                {t4PlayQuery.data?.hasCustomHeaders && (
+                  <span className="text-[11px] text-faint ml-1">（服务端带 Header 代理流）</span>
+                )}
+              </div>
+            )}
 
             {/* 操作栏 */}
             <div className="flex flex-wrap items-center gap-2 mt-3">
@@ -407,6 +504,27 @@ function WatchContent() {
                   <span className="ml-1 inline-block size-1.5 rounded-full bg-faint" aria-label="本剧跳过已关闭" />
                 )}
               </button>
+              {externalPlayUrl && (
+                <>
+                  <button
+                    className="btn-ghost btn-sm"
+                    onClick={async () => {
+                      const ok = await copyToClipboard(externalPlayUrl);
+                      toast(ok ? '已复制播放地址' : '复制失败，请手动复制', ok ? 'success' : 'error');
+                    }}
+                    title="复制当前真实播放地址（可粘贴到 IINA / VLC / Infuse）"
+                  >
+                    复制播放地址
+                  </button>
+                  <a
+                    href={`iina://weblink?url=${encodeURIComponent(externalPlayUrl)}`}
+                    className="btn-ghost btn-sm"
+                    title="调用本机 IINA 硬解播放（适用于 4K MKV / AC3 音轨）"
+                  >
+                    IINA 播放
+                  </a>
+                </>
+              )}
               <label className="flex items-center gap-1.5 text-xs text-muted ml-auto cursor-pointer">
                 <input
                   type="checkbox"
@@ -441,6 +559,25 @@ function WatchContent() {
 
           {/* 剧集侧栏 */}
           <aside className="bg-surface-raised rounded-lg p-3 h-fit">
+            {playLines.length > 1 && (
+              <div className="mb-3 pb-2.5 border-b border-line">
+                <div className="text-xs text-faint mb-1.5">播放线路（{playLines.length}）</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {playLines.map((line, i) => (
+                    <button
+                      key={`${line.name}-${i}`}
+                      className={cn(
+                        'btn btn-sm !py-1 !px-2 text-xs',
+                        i === safeLineIndex ? 'episode-active' : 'btn-ghost'
+                      )}
+                      onClick={() => setLineIndex(i)}
+                    >
+                      {line.name}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
             <div className="flex items-center justify-between gap-2 mb-2.5">
               <h2 className="text-sm font-semibold text-content">
                 剧集列表{episodes.length > 0 && `（${episodes.length}）`}
@@ -473,6 +610,7 @@ function WatchContent() {
                   <EpisodeButton
                     key={realIndex}
                     index={realIndex}
+                    label={episodeTitles[realIndex]}
                     active={realIndex === currentIndex}
                     onClick={() => goEpisode(realIndex)}
                   />
@@ -500,20 +638,33 @@ function WatchContent() {
 }
 
 /** 集数按钮：激活时自动滚动进可视区（长剧列表） */
-function EpisodeButton({ index, active, onClick }: { index: number; active: boolean; onClick: () => void }) {
+function EpisodeButton({
+  index,
+  label,
+  active,
+  onClick,
+}: {
+  index: number;
+  label?: string;
+  active: boolean;
+  onClick: () => void;
+}) {
   const ref = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     if (active) ref.current?.scrollIntoView({ block: 'nearest' });
   }, [active]);
 
+  const shortText = label && label.length <= 6 ? label : String(index + 1);
+
   return (
     <button
       ref={ref}
-      className={cn('btn btn-sm !px-1', active ? 'episode-active' : 'btn-ghost')}
+      className={cn('btn btn-sm !px-1 truncate', active ? 'episode-active' : 'btn-ghost')}
       onClick={onClick}
+      title={label || `第 ${index + 1} 集`}
     >
-      {index + 1}
+      {shortText}
     </button>
   );
 }

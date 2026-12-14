@@ -1,6 +1,8 @@
 import { NextResponse } from 'next/server';
 import { guardRequest } from '@/lib/api-guard';
 import { fetchUpstream, getCache, setCache } from '@/lib/fetch-utils';
+import { checkUpstreamAllowed } from '@/lib/ssrf';
+import { buildT4Url, isT4SourceUrl, parseT4Classes, parseT4LatestItems } from '@/lib/t4';
 import type { CmsLatestCategory, CmsLatestResponse, DoubanItem } from '@/lib/types';
 
 export const runtime = 'nodejs';
@@ -61,7 +63,23 @@ async function fetchClasses(baseUrl: string): Promise<CmsLatestCategory[]> {
   return classes;
 }
 
-/** 获取指定苹果 CMS 点播源的分类列表与最新更新列表 */
+async function fetchT4Classes(baseUrl: string): Promise<CmsLatestCategory[]> {
+  const key = `t4-classes:${baseUrl}`;
+  const cached = getCache<CmsLatestCategory[]>(key);
+  if (cached) return cached;
+
+  const res = await fetchUpstream(buildT4Url(baseUrl, {}), {
+    timeoutMs: 10_000,
+    headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
+  });
+  if (!res.ok) return [];
+  const data = (await res.json()) as RawCmsPayload;
+  const classes = parseT4Classes(data, false);
+  if (classes.length > 0) setCache(key, classes, 30 * 60_000);
+  return classes;
+}
+
+/** 获取指定苹果 CMS / TVBox T4 点播源的分类列表与最新更新列表 */
 export async function GET(req: Request) {
   const guarded = guardRequest(req);
   if (guarded) return guarded;
@@ -82,11 +100,59 @@ export async function GET(req: Request) {
     return NextResponse.json({ error: '无效的源地址' }, { status: 400 });
   }
 
+  const verdict = await checkUpstreamAllowed(sourceUrl);
+  if (!verdict.ok) {
+    return NextResponse.json({ error: verdict.reason }, { status: 400 });
+  }
+
   const cacheKey = `cms-latest:${sourceUrl}:${typeId}:${page}:${filterAdult ? '1' : '0'}`;
   const cached = getCache<CmsLatestResponse>(cacheKey);
   if (cached) return NextResponse.json(cached);
 
   try {
+    if (isT4SourceUrl(sourceUrl)) {
+      const targetUrl = typeId
+        ? buildT4Url(sourceUrl, { t: typeId, pg: String(page) })
+        : page > 1
+          ? buildT4Url(sourceUrl, { pg: String(page) })
+          : buildT4Url(sourceUrl, {});
+
+      const [rawClasses, listRes] = await Promise.all([
+        typeId || page > 1
+          ? fetchT4Classes(sourceUrl).catch(() => [] as CmsLatestCategory[])
+          : Promise.resolve([] as CmsLatestCategory[]),
+        fetchUpstream(targetUrl, {
+          timeoutMs: 12_000,
+          headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
+        }),
+      ]);
+
+      if (!listRes.ok) {
+        return NextResponse.json({ error: `T4 源响应异常 (${listRes.status})` }, { status: 502 });
+      }
+
+      const data = (await listRes.json()) as RawCmsPayload;
+      const inlineClasses = parseT4Classes(data, false);
+      if (inlineClasses.length > 0 && !typeId && page === 1) {
+        setCache(`t4-classes:${sourceUrl}`, inlineClasses, 30 * 60_000);
+      }
+      const mergedClasses = inlineClasses.length > 0 ? inlineClasses : rawClasses;
+      const classes = filterAdult
+        ? mergedClasses.filter((c) => !ADULT_RE.test(c.name))
+        : mergedClasses;
+      const items = parseT4LatestItems(data, filterAdult);
+
+      const payload: CmsLatestResponse = {
+        classes,
+        items,
+        page: Number(data.page) || page,
+        pagecount: Number(data.pagecount) || (items.length > 0 ? page + 1 : page),
+        total: Number(data.total) || items.length,
+      };
+      setCache(cacheKey, payload, 5 * 60_000);
+      return NextResponse.json(payload);
+    }
+
     const detailUrl = buildCmsUrl(sourceUrl, {
       ac: 'detail',
       pg: String(page),

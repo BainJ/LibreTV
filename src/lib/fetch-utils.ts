@@ -1,6 +1,6 @@
 /** 服务端上游请求工具：超时、重试、安全跳转、JSON 解析 */
 
-import { allowLivePrivate, checkLiveUrlAllowed, checkUpstreamAllowed, runWithSSRFProtection } from './ssrf';
+import { allowLivePrivate, allowPrivateSources, checkLiveUrlAllowed, checkUpstreamAllowed, runWithSSRFProtection } from './ssrf';
 
 export interface FetchOptions extends RequestInit {
   timeoutMs?: number;
@@ -109,7 +109,7 @@ export async function fetchWithSafeRedirects(
   // 关掉——预检放行、连接时不再复查，rebinding 域名即可读回内网响应体。
   // 取交集而非直接用开关：点播路径（allowPrivate=false）不受该开关影响，仍与
   // 修复前一样严格，开关只作用于本来就声明走直播口径的调用方。
-  const connectAllowPrivate = allowPrivate && allowLivePrivate();
+  const connectAllowPrivate = allowPrivate ? allowLivePrivate() : allowPrivateSources();
   return runWithSSRFProtection({ allowPrivate: connectAllowPrivate }, async () => {
     let current = url;
     // headerTimeout 超时即 abort 内部 controller；外部 signal（调用方死线/客户端断开）链入同一 controller
@@ -151,7 +151,7 @@ export async function fetchUpstream(url: string, options: FetchOptions = {}): Pr
 export async function fetchUpstreamWithMeta(url: string, options: FetchOptions = {}): Promise<FetchResult> {
   const { timeoutMs = 8000, retries = 0, safeRedirects = true, allowPrivate = false, ...init } = options;
   // 与 fetchWithSafeRedirects 同一口径（#980）：连接层放行内网＝直播口径 + 部署开关
-  const connectAllowPrivate = allowPrivate && allowLivePrivate();
+  const connectAllowPrivate = allowPrivate ? allowLivePrivate() : allowPrivateSources();
   // 外部 signal（调用方的总死线中断）与单次超时合并：任一触发即中断请求
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const signal = init.signal

@@ -3,6 +3,7 @@ import { guardRequest } from '@/lib/api-guard';
 import { cmsRequestHeaders, filterAdultResults, filterRelevantResults, normalizeTitle, parseSearchList } from '@/lib/cms-parser';
 import { fetchUpstream, getCache, setCache } from '@/lib/fetch-utils';
 import { checkUpstreamAllowed } from '@/lib/ssrf';
+import { buildT4Url, isT4SourceUrl, parseT4SearchList } from '@/lib/t4';
 import type { SearchResponse, SearchStreamEvent, SourceConfig, SourceSearchOutcome } from '@/lib/types';
 
 export const runtime = 'nodejs';
@@ -90,9 +91,12 @@ async function searchSource(source: SourceConfig, wd: string): Promise<SourceSea
     }, SEARCH_SOURCE_TIMEOUT_MS);
   });
 
+  const isT4 = isT4SourceUrl(source.url);
   const base = source.url.replace(/\/+$/, '');
   const fetchPage = async (page: number) => {
-    const api = `${base}?ac=videolist&wd=${encodeURIComponent(wd)}&pg=${page}`;
+    const api = isT4
+      ? buildT4Url(source.url, { wd, pg: String(page) })
+      : `${base}?ac=videolist&wd=${encodeURIComponent(wd)}&pg=${page}`;
     const res = await fetchUpstream(api, {
       timeoutMs: 8000,
       headers: cmsRequestHeaders(),
@@ -101,10 +105,12 @@ async function searchSource(source: SourceConfig, wd: string): Promise<SourceSea
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.json();
   };
+  const parsePage = (data: unknown) =>
+    isT4 ? parseT4SearchList(data, source) : parseSearchList(data, source);
 
   const run = async (): Promise<SourceSearchOutcome> => {
     const first = await fetchPage(1);
-    const list = parseSearchList(first, source);
+    const list = parsePage(first);
     // 源站真实总页数与配置上限取较小者；pagecount 缺失或非法时视为 1 页
     const rawPageCount = parseInt(String((first as { pagecount?: unknown }).pagecount ?? '1'), 10);
     const pageCount = Math.min(Number.isFinite(rawPageCount) ? Math.max(1, rawPageCount) : 1, SEARCH_MAX_PAGES);
@@ -112,7 +118,7 @@ async function searchSource(source: SourceConfig, wd: string): Promise<SourceSea
       const extraPages = await Promise.all(
         Array.from({ length: pageCount - 1 }, (_, i) => i + 2).map(async (page) => {
           try {
-            return parseSearchList(await fetchPage(page), source);
+            return parsePage(await fetchPage(page));
           } catch {
             return [];
           }

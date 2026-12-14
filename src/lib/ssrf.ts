@@ -66,6 +66,47 @@ function isBlockedIP(ip: string): boolean {
   return BLOCKED_NETWORKS.check(ip, 'ipv4');
 }
 
+const ALLOWED_PRIVATE_NETWORKS = new BlockList();
+for (const [network, prefix, type] of [
+  ['10.0.0.0', 8, 'ipv4'],         // 私有
+  ['127.0.0.0', 8, 'ipv4'],        // 回环
+  ['172.16.0.0', 12, 'ipv4'],      // 私有
+  ['192.168.0.0', 16, 'ipv4'],     // 私有
+  ['::1', 128, 'ipv6'],            // 回环
+] as const) {
+  ALLOWED_PRIVATE_NETWORKS.addSubnet(network, prefix, type);
+}
+
+/** 是否放行局域网/私有网段作为上游采集或 T4 源（由部署者显式开启 ALLOW_PRIVATE_SOURCES=1|true） */
+export function allowPrivateSources(): boolean {
+  const raw = (process.env.ALLOW_PRIVATE_SOURCES || '').trim().toLowerCase();
+  return raw === '1' || raw === 'true';
+}
+
+function isAllowedPrivateIP(ip: string): boolean {
+  const clean = stripBrackets(ip.trim());
+  if (clean.includes(':')) {
+    let normalized = clean;
+    try {
+      normalized = stripBrackets(new URL(`http://[${clean}]/`).hostname);
+    } catch { /* ignore */ }
+    const mapped = toIPv4(normalized);
+    if (mapped) return ALLOWED_PRIVATE_NETWORKS.check(mapped, 'ipv4');
+    return ALLOWED_PRIVATE_NETWORKS.check(normalized, 'ipv6');
+  }
+  return ALLOWED_PRIVATE_NETWORKS.check(clean, 'ipv4');
+}
+
+function isPrivateAllowedForHost(host: string): boolean {
+  if (!allowPrivateSources()) return false;
+  const clean = stripBrackets(host).toLowerCase();
+  if (clean === 'localhost') return true;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(clean) || clean.includes(':')) {
+    return isAllowedPrivateIP(clean);
+  }
+  return false;
+}
+
 /** 判断 IP 是否为私有/回环/链路本地/保留地址（SSRF 防护） */
 export function isPrivateIP(ip: string): boolean {
   return isBlockedIP(stripBrackets(ip.trim()));
@@ -79,6 +120,7 @@ export function isValidProxyUrl(urlString: string): boolean {
     const parsed = new URL(urlString);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
     const host = stripBrackets(parsed.hostname); // "[::1]" 也要能被黑名单命中
+    if (isPrivateAllowedForHost(host)) return true;
     if (BLOCKED_HOSTNAMES.has(host)) return false;
     if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':')) {
       if (isPrivateIP(host)) return false;
@@ -93,10 +135,14 @@ export function isValidProxyUrl(urlString: string): boolean {
 export async function isBlockedByDNS(urlString: string): Promise<boolean> {
   try {
     const hostname = stripBrackets(new URL(urlString).hostname);
+    if (isPrivateAllowedForHost(hostname)) return false;
     if (/^\d{1,3}(\.\d{1,3}){3}$/.test(hostname) || hostname.includes(':')) {
       return isPrivateIP(hostname);
     }
     const result = await dns.lookup(hostname, { all: true });
+    if (allowPrivateSources()) {
+      return result.some((r) => isPrivateIP(r.address) && !isAllowedPrivateIP(r.address));
+    }
     return result.some((r) => isPrivateIP(r.address));
   } catch {
     return false; // 解析失败不阻断，交给后续请求处理
@@ -300,11 +346,17 @@ export function createUpstreamDispatcher(
   if (proxyUrl) {
     let targetHost = '';
     try {
-      targetHost = new URL(options.url ?? '').hostname;
+      targetHost = stripBrackets(new URL(options.url ?? '').hostname);
     } catch {
       targetHost = '';
     }
-    if (!targetHost || !isNoProxyHost(targetHost)) {
+    const isLocalPrivate =
+      options.allowPrivate &&
+      targetHost &&
+      (targetHost.toLowerCase() === 'localhost' ||
+        ((/^\d{1,3}(\.\d{1,3}){3}$/.test(targetHost) || targetHost.includes(':')) &&
+          isAllowedPrivateIP(targetHost)));
+    if (!isLocalPrivate && (!targetHost || !isNoProxyHost(targetHost))) {
       return new ProxyAgent({ uri: proxyUrl });
     }
   }

@@ -246,8 +246,14 @@ export function PlayerShell({
       episodeKey: p.episodeKey,
       horizonSeconds,
       onProgress: (stats) => {
-        // 当前集预取完成且存在下一集：用独立预取器预热下一集前 7 分钟
-        if (stats.state === 'done' && p.nextUrl && p.nextEpisodeKey) {
+        // 当前集预取完成且存在下一集：用独立预取器预热下一集前 7 分钟（跳过未解析的 t4play:// 占位）
+        if (
+          stats.state === 'done' &&
+          p.nextUrl &&
+          !p.nextUrl.startsWith('t4play://') &&
+          !isNativeMediaUrl(p.nextUrl) &&
+          p.nextEpisodeKey
+        ) {
           getNextEpisodePrefetcher().ensure({
             m3u8Url: p.nextUrl,
             currentTime: 0,
@@ -357,9 +363,13 @@ export function PlayerShell({
     propsRef.current.onEnded?.();
   };
 
-  /** mp4/webm 等直链交给原生 video，不经过 hls.js（直播播放器已有同样分支） */
-  const isNativeMediaUrl = (url: string): boolean =>
-    /\.(mp4|m4v|mov|webm|ogv|ogg)(?:[?#]|$)/i.test(url.split(/[?#]/, 1)[0]);
+  /** mp4/webm/mkv 直链及非 HLS 的 /api/t4/stream 代理流交给原生 video，不经过 hls.js */
+  const isNativeMediaUrl = (url: string): boolean => {
+    if (url.startsWith('/api/t4/stream')) {
+      return !/[?&]mode=hls(?:&|$)/i.test(url);
+    }
+    return /\.(mp4|m4v|mov|webm|mkv|ogv|ogg)(?:[?#]|$)/i.test(url.split(/[?#]/, 1)[0]);
+  };
 
   /** 进度恢复监听：HLS 与原生直链共用，重建链路时只挂一份 */
   const attachRestoreListeners = (video: HTMLVideoElement, mediaUrl: string): (() => void) => {

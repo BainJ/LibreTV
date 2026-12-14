@@ -3,6 +3,7 @@ import { guardRequest } from '@/lib/api-guard';
 import { checkUpstreamAllowed } from '@/lib/ssrf';
 import { fetchUpstream } from '@/lib/fetch-utils';
 import { parseSearchList } from '@/lib/cms-parser';
+import { buildT4Url, isT4SourceUrl, parseT4SearchList } from '@/lib/t4';
 
 export const runtime = 'nodejs';
 
@@ -28,8 +29,10 @@ export async function POST(req: Request) {
   }
 
   const start = Date.now();
+  const isT4 = isT4SourceUrl(url);
   try {
-    const res = await fetchUpstream(`${url}?ac=videolist&wd=test`, {
+    const testUrl = isT4 ? buildT4Url(url, { wd: 'test' }) : `${url}?ac=videolist&wd=test`;
+    const res = await fetchUpstream(testUrl, {
       timeoutMs: 6000,
       headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122.0.0.0 Safari/537.36', Accept: 'application/json' },
     });
@@ -38,7 +41,9 @@ export async function POST(req: Request) {
       return NextResponse.json({ ok: false, ms, error: `HTTP ${res.status}` });
     }
     const data = await res.json();
-    const list = parseSearchList(data, { key: 'test', name: 'test', url });
+    const list = isT4
+      ? parseT4SearchList(data, { key: 'test', name: 'test', url })
+      : parseSearchList(data, { key: 'test', name: 'test', url });
     return NextResponse.json({ ok: true, ms, count: list.length });
   } catch (err) {
     return NextResponse.json({

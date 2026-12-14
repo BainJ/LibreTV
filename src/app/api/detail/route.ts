@@ -3,6 +3,7 @@ import { guardRequest } from '@/lib/api-guard';
 import { cmsRequestHeaders, parseDetail, parseDetailPageHtml } from '@/lib/cms-parser';
 import { fetchUpstream, getCache, setCache } from '@/lib/fetch-utils';
 import { checkUpstreamAllowed } from '@/lib/ssrf';
+import { buildT4Url, isT4SourceUrl, parseT4Detail } from '@/lib/t4';
 import type { SourceConfig, VideoDetail } from '@/lib/types';
 
 export const runtime = 'nodejs';
@@ -34,11 +35,12 @@ export async function GET(req: Request) {
   const source = parseSource(url.searchParams.get('source'));
   const baseUrl = (url.searchParams.get('baseUrl') || '').trim(); // 可选：详情页根地址
 
-  if (!id || !/^[\w-]+$/.test(id)) {
-    return NextResponse.json({ error: '无效的视频ID' }, { status: 400 });
-  }
   if (!source) {
     return NextResponse.json({ error: '无效的点播源配置' }, { status: 400 });
+  }
+  const isT4 = isT4SourceUrl(source.url);
+  if (!id || (isT4 ? id.length > 2048 || /[\r\n\0]/.test(id) : !/^[\w-]+$/.test(id))) {
+    return NextResponse.json({ error: '无效的视频ID' }, { status: 400 });
   }
 
   try {
@@ -59,36 +61,50 @@ export async function GET(req: Request) {
 
     let resolved: VideoDetail | null = null;
 
-    // 1) 标准列表接口
-    const api = `${source.url.replace(/\/+$/, '')}?ac=videolist&ids=${encodeURIComponent(id)}`;
-    const res = await fetchUpstream(api, { timeoutMs: 10000, headers: cmsRequestHeaders() });
-    if (res.ok) {
+    if (isT4) {
+      const api = buildT4Url(source.url, { ac: 'detail', ids: id });
+      const res = await fetchUpstream(api, { timeoutMs: 12000, headers: cmsRequestHeaders() });
+      if (!res.ok) {
+        return NextResponse.json({ error: `T4 详情请求失败 (HTTP ${res.status})` }, { status: 502 });
+      }
       const data = await res.json();
       try {
-        const detail = parseDetail(data, source);
-        if (detail.episodes.length > 0) {
-          resolved = detail;
-        }
-        // 有详情但无播放地址 → 继续尝试详情页
+        resolved = parseT4Detail(data, source);
       } catch {
-        // 列表接口无内容 → 继续尝试详情页
+        resolved = null;
       }
-    }
+    } else {
+      // 1) 标准列表接口
+      const api = `${source.url.replace(/\/+$/, '')}?ac=videolist&ids=${encodeURIComponent(id)}`;
+      const res = await fetchUpstream(api, { timeoutMs: 10000, headers: cmsRequestHeaders() });
+      if (res.ok) {
+        const data = await res.json();
+        try {
+          const detail = parseDetail(data, source);
+          if (detail.episodes.length > 0) {
+            resolved = detail;
+          }
+          // 有详情但无播放地址 → 继续尝试详情页
+        } catch {
+          // 列表接口无内容 → 继续尝试详情页
+        }
+      }
 
-    // 2) 详情页 HTML 提取
-    if (!resolved && /^https?:\/\//.test(detailRoot)) {
-      const detailVerdict = await checkUpstreamAllowed(detailRoot);
-      if (!detailVerdict.ok) {
-        return NextResponse.json({ error: detailVerdict.reason }, { status: 400 });
-      }
-      const detailUrl = `${detailRoot}/index.php/vod/detail/id/${id}.html`;
-      const detailRes = await fetchUpstream(detailUrl, {
-        timeoutMs: 10000,
-        headers: { 'User-Agent': cmsRequestHeaders()['User-Agent'] },
-      });
-      if (detailRes.ok) {
-        const html = await detailRes.text();
-        resolved = parseDetailPageHtml(html, source);
+      // 2) 详情页 HTML 提取
+      if (!resolved && /^https?:\/\//.test(detailRoot)) {
+        const detailVerdict = await checkUpstreamAllowed(detailRoot);
+        if (!detailVerdict.ok) {
+          return NextResponse.json({ error: detailVerdict.reason }, { status: 400 });
+        }
+        const detailUrl = `${detailRoot}/index.php/vod/detail/id/${id}.html`;
+        const detailRes = await fetchUpstream(detailUrl, {
+          timeoutMs: 10000,
+          headers: { 'User-Agent': cmsRequestHeaders()['User-Agent'] },
+        });
+        if (detailRes.ok) {
+          const html = await detailRes.text();
+          resolved = parseDetailPageHtml(html, source);
+        }
       }
     }
 

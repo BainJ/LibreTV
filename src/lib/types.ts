@@ -40,9 +40,34 @@ export interface VideoInfo {
   sourceUrl?: string;
 }
 
+export interface PlayLine {
+  name: string;
+  episodes: string[];
+  episodeTitles?: string[];
+}
+
 export interface VideoDetail {
   episodes: string[];
+  /** 可选：各集标题（T4 源常见，如「第01集」「4K原画」） */
+  episodeTitles?: string[];
+  /** 可选：多线路播放列表（T4 源支持线路切换） */
+  playLines?: PlayLine[];
   videoInfo: VideoInfo;
+}
+
+export interface T4PlayQuality {
+  label: string;
+  url: string;
+  directUrl: string;
+  isNative?: boolean;
+}
+
+export interface T4PlayResolveResponse {
+  url: string;
+  directUrl: string;
+  qualities: T4PlayQuality[];
+  hasCustomHeaders: boolean;
+  isNative?: boolean;
 }
 
 export interface DoubanItem {
