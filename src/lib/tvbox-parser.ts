@@ -13,8 +13,8 @@ import {
  * 使同一份订阅入口同时兼容 LibreTV-SourceList、TVBOX 配置与接口目录三种格式。
  *
  * 仅导入「直连类」条目（与本站现有能力对齐）：
- * - 点播：type=1 的 JSON 接口（即 Apple CMS 采集站）；部分共享配置省略 type 或写成 0，
- *   但地址命中 Apple CMS 特征时一并宽容导入；
+ * - 点播：type=1 的 JSON 接口（即 Apple CMS 采集站）与 type=4 的标准 T4 HTTP 接口；
+ *   部分共享配置省略 type 或写成 0，但地址命中 Apple CMS 特征时一并宽容导入；
  * - 直播：type=0（或省略）的 M3U 播放列表，可带 EPG 节目单地址。
  *
  * Spider 类（csp_xxx / jar / js / py）需要 TVBOX 引擎才能在 Node 侧运行，XML 接口、
@@ -23,7 +23,7 @@ import {
  * 本模块只做字段裁剪、去重与上限控制，不涉及网络与 SSRF（由调用方负责校验）。
  */
 
-/** TVBOX 站点类型：0=XML 接口，1=JSON 接口，3=Spider，4=JSON 外链 */
+/** TVBOX 站点类型：0=XML 接口，1=JSON 接口，3=Spider，4=标准 T4 HTTP 接口 */
 const SITE_TYPE_XML = 0;
 const SITE_TYPE_JSON = 1;
 const SITE_TYPE_SPIDER = 3;
@@ -380,7 +380,7 @@ export function describeParseStats(
   return parts.join('，');
 }
 
-/** 收集点播源：只接受 Apple CMS 直连接口 */
+/** 收集点播源：接受 Apple CMS 直连接口（type=1）与标准 T4 HTTP 接口（type=4） */
 function collectVodSources(rawSites: unknown[], skipped: SkipCounter) {
   const seen = new Set<string>();
   const sources: SourceListPayload['sources'] = [];
@@ -406,18 +406,20 @@ function collectVodSources(rawSites: unknown[], skipped: SkipCounter) {
       markSkipped(skipped, LOCAL_ASSET_PATTERN.test(api) ? 'spider' : 'invalidUrl', name);
       continue;
     }
-    // 站点自身声明不可搜索：本站只有搜索入口，导入后无从使用
-    if (site.searchable === 0 || site.searchable === '0') {
+    // 站点自身声明不可搜索：Apple CMS 仅走搜索入口，但 T4（type=4）接口支持分类浏览与片单，直接保留
+    if (type !== SITE_TYPE_API && (site.searchable === 0 || site.searchable === '0')) {
       markSkipped(skipped, 'unsearchable', name);
       continue;
     }
 
-    // 可导入判定：显式 JSON 接口，或类型缺失/写成 XML、外链但地址命中 Apple CMS 特征
+    // 可导入判定：显式 JSON 接口（type=1）、标准 T4 HTTP 接口（type=4），
+    // 或类型缺失/写成 XML 但地址命中 Apple CMS 特征
     const importable =
       type === SITE_TYPE_JSON ||
-      ((type === undefined || type === SITE_TYPE_XML || type === SITE_TYPE_API) && CMS_API_PATTERN.test(api));
+      type === SITE_TYPE_API ||
+      ((type === undefined || type === SITE_TYPE_XML) && CMS_API_PATTERN.test(api));
     if (!importable) {
-      markSkipped(skipped, type === SITE_TYPE_API ? 'spider' : 'xml', name);
+      markSkipped(skipped, 'xml', name);
       continue;
     }
 

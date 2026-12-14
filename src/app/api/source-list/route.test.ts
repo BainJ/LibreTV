@@ -15,20 +15,39 @@ const state = vi.hoisted(() => ({
   proxyAllowed: (() => true) as (url: string) => boolean,
   /** 直播源校验的模拟开关 */
   liveAllowed: true as boolean,
+  /** 模拟 JarBridge 响应（null 表示未启用或不使用） */
+  bridgeLoadStatus: 200 as number,
+  bridgeConfig: null as unknown,
 }));
 
 vi.mock('@/lib/fetch-utils', () => ({
-  fetchUpstream: vi.fn(
-    async () =>
-      new Response(state.rawText ?? JSON.stringify(state.body), {
+  fetchUpstream: vi.fn(async (url: string, init?: RequestInit) => {
+    if (url.endsWith('/api/load') && init?.method === 'POST') {
+      return new Response(JSON.stringify({ ok: state.bridgeLoadStatus < 400 }), {
+        status: state.bridgeLoadStatus,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (url.endsWith('/config') && state.bridgeConfig !== null) {
+      return new Response(JSON.stringify(state.bridgeConfig), {
         status: 200,
         headers: { 'content-type': 'application/json' },
-      })
-  ),
+      });
+    }
+    return new Response(state.rawText ?? JSON.stringify(state.body), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  }),
 }));
 
 vi.mock('@/lib/ssrf', () => ({
-  checkUpstreamAllowed: vi.fn(async () => ({ ok: true })),
+  checkUpstreamAllowed: vi.fn(async (url: string) => {
+    if (url.startsWith('https://feed.example.com/') || url.startsWith('http://192.168.3.182:9988/')) {
+      return { ok: true };
+    }
+    return state.proxyAllowed(url) ? { ok: true } : { ok: false, reason: '地址不在允许范围内' };
+  }),
   checkLiveUrlAllowed: vi.fn(async () => ({ ok: state.liveAllowed })),
   isValidProxyUrl: vi.fn((url: string) => state.proxyAllowed(url)),
 }));
@@ -63,6 +82,9 @@ beforeEach(() => {
   state.rawText = null;
   state.proxyAllowed = () => true;
   state.liveAllowed = true;
+  state.bridgeLoadStatus = 200;
+  state.bridgeConfig = null;
+  delete process.env.JAR_BRIDGE_URL;
 });
 
 describe('GET /api/source-list', () => {
@@ -179,5 +201,53 @@ describe('GET /api/source-list', () => {
 
     expect(res.status).toBe(400);
     expect(data.error).toBe('订阅内容不是合法的 JSON');
+  });
+
+  it('配置 JAR_BRIDGE_URL 时自动桥接 csp_* 站点并合并 T4 源且不计入跳过', async () => {
+    process.env.JAR_BRIDGE_URL = 'http://192.168.3.182:9988';
+    state.body = {
+      sites: [
+        { name: '蜘蛛A', type: 3, api: 'csp_AppYs' },
+        { name: '蜘蛛B', type: 3, api: 'csp_Guazi' },
+      ],
+      lives: [{ name: '直播', type: 0, url: 'https://live.example.com/list.m3u' }],
+    };
+    state.bridgeConfig = {
+      sites: [
+        { name: '瓜子', type: 4, api: 'http://192.168.3.182:9988/t4/guazi', searchable: 1 },
+        { name: '片单', type: 4, api: 'http://192.168.3.182:9988/t4/douban', searchable: 0 },
+      ],
+    };
+
+    const res = await GET(makeRequest());
+    const data = await readJson(res);
+
+    expect(res.status).toBe(200);
+    expect(data.sources).toEqual([
+      { name: '瓜子', url: 'http://192.168.3.182:9988/t4/guazi' },
+      { name: '片单', url: 'http://192.168.3.182:9988/t4/douban' },
+    ]);
+    expect(data.liveSources).toHaveLength(1);
+    expect(data.stats).toMatchObject({ format: 'tvbox', skipped: 0, skippedByReason: {} });
+  });
+
+  it('JarBridge 加载失败时优雅降级，不阻断原有直播源与普通源导入', async () => {
+    process.env.JAR_BRIDGE_URL = 'http://192.168.3.182:9988';
+    state.bridgeLoadStatus = 502;
+    state.body = {
+      sites: [
+        { name: '正版源', type: 1, api: 'https://vod.example.com/api.php/provide/vod' },
+        { name: '蜘蛛A', type: 3, api: 'csp_AppYs' },
+      ],
+      lives: [{ name: '直播', type: 0, url: 'https://live.example.com/list.m3u' }],
+    };
+
+    const res = await GET(makeRequest());
+    const data = await readJson(res);
+
+    expect(res.status).toBe(200);
+    expect(data.sources).toEqual([{ name: '正版源', url: 'https://vod.example.com/api.php/provide/vod' }]);
+    expect(data.liveSources).toHaveLength(1);
+    expect(data.stats).toMatchObject({ format: 'tvbox', skipped: 1, skippedByReason: { spider: 1 } });
   });
 });

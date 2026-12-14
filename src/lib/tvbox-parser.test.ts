@@ -73,7 +73,27 @@ describe('parseTvboxPayload', () => {
     expect(result.stats?.skipped).toBe(0);
   });
 
-  it('Spider、本地资源、XML 与非 CMS 外链站点跳过并分类计数', () => {
+  it('支持导入 type=4 的标准 T4 HTTP 接口（含局域网与 searchable=0）', () => {
+    const result = parseTvboxPayload({
+      sites: [
+        { name: '瓜子T4', type: 4, api: 'http://192.168.3.182:9988/t4/guazi', searchable: 1 },
+        { name: '片单T4', type: 4, api: 'http://192.168.3.182:9988/t4/douban/', searchable: 0 },
+        { name: '公网T4', type: 4, api: 'https://api.example.com/t4/list' },
+        { name: '非法T4协议', type: 4, api: 'ftp://api.example.com/t4/list' },
+        { name: '非法T4脚本', type: 4, api: 'https://cdn.example.com/plugin.js' },
+      ],
+    });
+
+    expect(result.sources).toEqual([
+      { name: '瓜子T4', url: 'http://192.168.3.182:9988/t4/guazi' },
+      { name: '片单T4', url: 'http://192.168.3.182:9988/t4/douban' },
+      { name: '公网T4', url: 'https://api.example.com/t4/list' },
+    ]);
+    expect(result.stats?.skipped).toBe(2);
+    expect(result.stats?.skippedByReason).toEqual({ invalidUrl: 1, spider: 1 });
+  });
+
+  it('Spider、本地资源与 XML 站点跳过并分类计数', () => {
     const result = parseTvboxPayload({
       sites: [
         { name: '正版源', type: 1, api: 'https://ok.example.com/api.php/provide/vod' },
@@ -81,13 +101,12 @@ describe('parseTvboxPayload', () => {
         { name: '蜘蛛B', api: 'https://cdn.example.com/spider.jar' },
         { name: '本地JS', type: 1, api: './json/heimuer.js' },
         { name: 'XML站', type: 0, api: 'https://xml.example.com/api.php/provide/vod/at/xml' },
-        { name: '外链站', type: 4, api: 'https://api.example.com/v1/list' },
       ],
     });
 
     expect(result.sources.map((s) => s.name)).toEqual(['正版源']);
-    expect(result.stats?.skipped).toBe(5);
-    expect(result.stats?.skippedByReason).toEqual({ spider: 4, xml: 1 });
+    expect(result.stats?.skipped).toBe(4);
+    expect(result.stats?.skippedByReason).toEqual({ spider: 3, xml: 1 });
     expect(result.stats?.skippedSamples).toEqual(['蜘蛛A', '蜘蛛B', '本地JS']);
   });
 
