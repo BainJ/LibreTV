@@ -336,8 +336,15 @@ function parseHeaderLines(text: string): Record<string, string> {
     const idx = line.indexOf(':');
     if (idx <= 0) continue;
     const key = line.slice(0, idx).trim();
-    const val = line.slice(idx + 1).trim();
+    let val = line.slice(idx + 1).trim();
     if (!key || !val || !/^[A-Za-z0-9-]+$/.test(key)) continue;
+    if (/%[0-9A-Fa-f]{2}/.test(val)) {
+      try {
+        val = decodeURIComponent(val);
+      } catch {
+        // ignore malformed percent encoding
+      }
+    }
     out[key] = val;
   }
   return out;
@@ -544,8 +551,8 @@ export async function resolveT4Play(
   // 优先选第一个 .m3u8（浏览器兼容性最好），否则选第一档（如原画/超清）
   const preferred = qualities.find((q) => isHlsMediaUrl(q.url)) ?? qualities[0];
   const headers: Record<string, string> = {
-    ...topHeaders,
     ...(preferred.headers ?? {}),
+    ...topHeaders,
   };
 
   return {

@@ -162,6 +162,13 @@ describe('T4 播放画质解析与流式代理签名', () => {
       headers: { 'User-Agent': 'CustomUA/1.0' },
     });
 
+    // 真实瓜子样本：Base64 解码后值内含百分号编码（User-Agent:Lavf%2F57.83.100）
+    const guaziProxy = `http://127.0.0.1:-1/proxy?do=m3u8&url=${encodeURIComponent(targetM3u8)}&headers=VXNlci1BZ2VudDpMYXZmJTJGNTcuODMuMTAw`;
+    expect(unwrapLocalProxyUrl(guaziProxy)).toEqual({
+      url: targetM3u8,
+      headers: { 'User-Agent': 'Lavf/57.83.100' },
+    });
+
     // 普通外链原样返回
     expect(unwrapLocalProxyUrl('https://cdn.example.com/a.m3u8')).toEqual({
       url: 'https://cdn.example.com/a.m3u8',

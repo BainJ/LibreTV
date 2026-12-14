@@ -52,7 +52,7 @@ export async function GET(req: Request) {
     const resolved = await resolveT4Play(sourceUrl, flag, id);
 
     const qualities: T4PlayQuality[] = resolved.qualities.map((q) => {
-      const qHeaders = { ...resolved.headers, ...(q.headers ?? {}) };
+      const qHeaders = { ...(q.headers ?? {}), ...resolved.headers };
       const qHasHeaders = Object.keys(qHeaders).length > 0;
       const isHls = isHlsMediaUrl(q.url);
       const playUrl = qHasHeaders
