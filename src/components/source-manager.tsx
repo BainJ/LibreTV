@@ -769,14 +769,37 @@ function HomePanel() {
         <SelectRow
           label="推荐数据源"
           value={store.recommendSource}
-          onChange={(v) => store.updateSettings({ recommendSource: v as 'douban' | 'bangumi' | 'hot-list' })}
+          onChange={(v) =>
+            store.updateSettings({
+              recommendSource: v as 'douban' | 'bangumi' | 'hot-list' | 'cms' | `sub:${string}`,
+            })
+          }
           options={[
             { value: 'douban', label: '豆瓣', hint: '热门电影与剧集' },
             { value: 'bangumi', label: 'Bangumi', hint: '每日新番放送（免 key）' },
             { value: 'hot-list', label: '影视榜单', hint: '豆瓣周榜 / 百度热播' },
+            ...store.subscriptions.map((sub) => {
+              const prefix = subKeyPrefix(sub.url);
+              const count = store.customAPIs.filter((a) => keyBelongsToSubscription(a.key, prefix)).length;
+              let label = sub.name?.trim() || '';
+              if (!label) {
+                try {
+                  const u = new URL(sub.url);
+                  const seg = u.pathname.split('/').filter(Boolean).pop();
+                  label = seg ? `${u.hostname} / ${decodeURIComponent(seg)}` : u.hostname;
+                } catch {
+                  label = sub.url;
+                }
+              }
+              return {
+                value: `sub:${sub.url}`,
+                label,
+                hint: `订阅源 · ${count} 个点播源`,
+              };
+            }),
           ]}
         />
-        <DoubanCategoryEditor />
+        {store.recommendSource === 'douban' && <DoubanCategoryEditor />}
       </div>
     </section>
   );

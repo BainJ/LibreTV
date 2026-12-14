@@ -20,10 +20,14 @@ export interface AppSettings {
   yellowFilter: boolean;
   adFilter: boolean;
   doubanEnabled: boolean;
-  /** 首页推荐数据源：豆瓣热门 / Bangumi 每日放送（免 key）/ 影视热榜（60s API） */
-  recommendSource: 'douban' | 'bangumi' | 'hot-list';
+  /** 首页推荐数据源：豆瓣热门 / Bangumi 每日放送 / 影视热榜 / 外部源最新 / 具体某条数据源订阅（sub:<url>） */
+  recommendSource: 'douban' | 'bangumi' | 'hot-list' | 'cms' | `sub:${string}`;
   /** 用户是否在设置中主动选择过推荐数据源；为 false 时部署者的 DEFAULT_RECOMMEND_SOURCE 默认值可生效 */
   recommendSourceTouched: boolean;
+  /** 外部源首页推荐：允许在首页切换显示的源 key 列表（空数组 = 显示全部已启用点播源） */
+  cmsRecommendKeys: string[];
+  /** 外部源首页推荐：当前默认/选中的源 key */
+  cmsActiveSourceKey: string;
   /**
    * 首页豆瓣推荐的自定义栏目（栏目名 + type + tag）。
    * 空数组 = 使用内置预设标签；非空时首页按此顺序展示栏目并覆盖内置分类。
@@ -354,6 +358,8 @@ export const useAppStore = create<AppState>()(
       doubanEnabled: true,
       recommendSource: 'hot-list',
       recommendSourceTouched: false,
+      cmsRecommendKeys: [],
+      cmsActiveSourceKey: '',
       doubanCategories: [],
       autoplayNext: true,
       // 音量放大默认关闭：开启后对所有音量档位整体抬高约 1.8 倍，交给用户显式选择
@@ -960,6 +966,8 @@ export const useAppStore = create<AppState>()(
         doubanEnabled: s.doubanEnabled,
         recommendSource: s.recommendSource,
         recommendSourceTouched: s.recommendSourceTouched,
+        cmsRecommendKeys: s.cmsRecommendKeys,
+        cmsActiveSourceKey: s.cmsActiveSourceKey,
         doubanCategories: s.doubanCategories,
         autoplayNext: s.autoplayNext,
         volumeBoost: s.volumeBoost,

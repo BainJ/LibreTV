@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/client-api';
-import { useAppStore } from '@/lib/store';
+import { useAppStore, subKeyPrefix, keyBelongsToSubscription } from '@/lib/store';
 import { cn } from '@/lib/utils';
 import type { DoubanItem } from '@/lib/types';
 import {
@@ -17,12 +17,16 @@ import { DoubanCard } from './video-card';
 
 const WEEKDAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
 
-/** 首页推荐区：数据源由设置决定（豆瓣热门 / Bangumi 新番放送 / 影视热榜），二选一展示 */
+/** 首页推荐区：数据源由设置决定（豆瓣热门 / Bangumi 新番放送 / 影视热榜 / 外部数据源订阅） */
 export function RecommendSection({ onPick }: { onPick: (title: string) => void }) {
   const doubanEnabled = useAppStore((s) => s.doubanEnabled);
   const recommendSource = useAppStore((s) => s.recommendSource);
 
   if (!doubanEnabled) return null;
+  if (recommendSource.startsWith('sub:')) {
+    return <CmsSourceView subUrl={recommendSource.slice(4)} onPick={onPick} />;
+  }
+  if (recommendSource === 'cms') return <CmsSourceView onPick={onPick} />;
   if (recommendSource === 'bangumi') return <BangumiView onPick={onPick} />;
   if (recommendSource === 'hot-list') return <HotListView onPick={onPick} />;
   return <DoubanView onPick={onPick} />;
@@ -261,6 +265,148 @@ function HotListView({ onPick }: { onPick: (title: string) => void }) {
           {items.map((item) => (
             <DoubanCard key={item.id} item={item} onClick={() => onPick(item.title)} />
           ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+/** 外部源最新更新：可在已添加的点播源之间自由切换，并按各源分类浏览最新剧集与电影 */
+function CmsSourceView({ subUrl, onPick }: { subUrl?: string; onPick: (title: string) => void }) {
+  const customAPIs = useAppStore((s) => s.customAPIs);
+  const selectedKeys = useAppStore((s) => s.selectedKeys);
+  const cmsActiveSourceKey = useAppStore((s) => s.cmsActiveSourceKey);
+  const updateSettings = useAppStore((s) => s.updateSettings);
+  const yellowFilter = useAppStore((s) => s.yellowFilter);
+
+  const availableSources = useMemo(() => {
+    const scoped = subUrl
+      ? customAPIs.filter((s) => keyBelongsToSubscription(s.key, subKeyPrefix(subUrl)))
+      : customAPIs;
+    const selectedSet = new Set(selectedKeys);
+    const enabled = scoped.filter((s) => selectedSet.has(s.key));
+    return enabled.length > 0 ? enabled : scoped;
+  }, [customAPIs, selectedKeys, subUrl]);
+
+  const [activeTypeId, setActiveTypeId] = useState<string>('');
+
+  const activeSource = useMemo(
+    () => availableSources.find((s) => s.key === cmsActiveSourceKey) ?? availableSources[0],
+    [availableSources, cmsActiveSourceKey]
+  );
+
+  useEffect(() => {
+    if (activeSource && activeSource.key !== cmsActiveSourceKey) {
+      updateSettings({ cmsActiveSourceKey: activeSource.key });
+      setActiveTypeId('');
+    }
+  }, [activeSource, cmsActiveSourceKey, updateSettings]);
+
+  const query = useInfiniteQuery({
+    queryKey: ['cms-latest', activeSource?.url ?? '', activeTypeId, yellowFilter],
+    enabled: Boolean(activeSource?.url),
+    initialPageParam: 1,
+    queryFn: ({ pageParam, signal }) =>
+      api.sourceLatest(activeSource!.url, activeTypeId, pageParam, yellowFilter, signal),
+    getNextPageParam: (lastPage) =>
+      lastPage.items.length > 0 && lastPage.page < lastPage.pagecount ? lastPage.page + 1 : undefined,
+    retry: false,
+  });
+
+  const classes = query.data?.pages[0]?.classes ?? [];
+  const items = useMemo(() => {
+    const seen = new Set<string>();
+    const out: DoubanItem[] = [];
+    for (const page of query.data?.pages ?? []) {
+      for (const item of page.items) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        out.push(item);
+      }
+    }
+    return out;
+  }, [query.data]);
+
+  const switchSource = (key: string) => {
+    if (key === activeSource?.key) return;
+    updateSettings({ cmsActiveSourceKey: key });
+    setActiveTypeId('');
+  };
+
+  if (availableSources.length === 0) {
+    return (
+      <section aria-label="外部源最新推荐">
+        <p className="text-center text-sm text-faint py-8">
+          还没有添加任何点播源，请先在右上角「设置 → 源管理」中添加点播源或订阅
+        </p>
+      </section>
+    );
+  }
+
+  return (
+    <section aria-label="外部源最新推荐">
+      {/* 外部源切换栏 */}
+      <div className="mb-3">
+        <div className="flex flex-wrap items-center gap-1.5 max-h-24 overflow-y-auto pr-1">
+          {availableSources.map((src) => (
+            <button
+              key={src.key}
+              type="button"
+              className={cn(
+                'px-2.5 py-1 rounded-md text-xs font-medium transition-colors',
+                src.key === activeSource?.key
+                  ? 'bg-accent text-on-accent'
+                  : 'bg-chip text-muted hover:text-content hover:bg-hover'
+              )}
+              onClick={() => switchSource(src.key)}
+              title={src.url}
+            >
+              {src.name}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* 当前源分类标签栏 */}
+      <div className="flex flex-wrap gap-1.5 mb-4 max-h-20 overflow-y-auto pr-1">
+        <ChipButton active={activeTypeId === ''} onClick={() => setActiveTypeId('')}>
+          全部最新
+        </ChipButton>
+        {classes.map((c) => (
+          <ChipButton key={c.id} active={activeTypeId === c.id} onClick={() => setActiveTypeId(c.id)}>
+            {c.name}
+          </ChipButton>
+        ))}
+      </div>
+
+      {query.isError && items.length === 0 ? (
+        <div className="text-center text-sm text-faint py-8">
+          <p>该源最新内容加载失败（{query.error instanceof Error ? query.error.message : '请求失败'}）</p>
+          <button className="btn-ghost btn-sm mt-2" onClick={() => void query.refetch()}>重试</button>
+        </div>
+      ) : query.isLoading ? (
+        <GridSkeleton />
+      ) : items.length === 0 ? (
+        <p className="text-center text-sm text-faint py-8">该分类暂无内容，可切换其他分类或点播源</p>
+      ) : (
+        <div data-recommendation-grid className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 gap-2.5">
+          {items.map((item) => (
+            <DoubanCard key={item.id} item={item} onClick={() => onPick(item.title)} />
+          ))}
+        </div>
+      )}
+
+      {items.length > 0 && (
+        <div className="text-center text-sm text-muted py-6">
+          {query.isFetchingNextPage ? (
+            <p role="status">正在加载下一页...</p>
+          ) : query.hasNextPage ? (
+            <button className="btn-ghost btn-sm" onClick={() => void query.fetchNextPage({ cancelRefetch: false })}>
+              加载更多
+            </button>
+          ) : (
+            <p role="status">已显示全部 {items.length} 部影片</p>
+          )}
         </div>
       )}
     </section>
