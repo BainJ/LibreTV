@@ -24,6 +24,7 @@ export interface T4PlayRef {
 export interface RawT4Quality {
   label: string;
   url: string;
+  headers?: Record<string, string>;
 }
 
 export interface ResolvedT4Play {
@@ -320,21 +321,128 @@ export function normalizeT4Headers(raw: unknown): Record<string, string> {
   return out;
 }
 
+const LOCAL_PROXY_URL_RE =
+  /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::(?:-1|\d+))?\/proxy\?/i;
+
+function parseHeaderLines(text: string): Record<string, string> {
+  const trimmed = text.trim();
+  if (!trimmed) return {};
+  if (trimmed.startsWith('{')) {
+    const parsed = normalizeT4Headers(trimmed);
+    if (Object.keys(parsed).length > 0) return parsed;
+  }
+  const out: Record<string, string> = {};
+  for (const line of trimmed.split(/\r?\n/)) {
+    const idx = line.indexOf(':');
+    if (idx <= 0) continue;
+    const key = line.slice(0, idx).trim();
+    const val = line.slice(idx + 1).trim();
+    if (!key || !val || !/^[A-Za-z0-9-]+$/.test(key)) continue;
+    out[key] = val;
+  }
+  return out;
+}
+
+function decodeProxyHeadersParam(raw: string): Record<string, string> {
+  const candidates: string[] = [raw.trim()];
+  if (raw.includes('%')) {
+    try {
+      const dec = decodeURIComponent(raw).trim();
+      if (dec && dec !== candidates[0]) candidates.unshift(dec);
+    } catch {
+      // ignore malformed percent encoding
+    }
+  }
+
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    if (candidate.startsWith('{')) {
+      const direct = parseHeaderLines(candidate);
+      if (Object.keys(direct).length > 0) return direct;
+    }
+    // 兼容 URL-safe Base64 与 URLSearchParams 将 '+' 解为空格的情况
+    const normalized = candidate.replace(/ /g, '+').replace(/-/g, '+').replace(/_/g, '/');
+    const padLen = normalized.length % 4;
+    const padded = padLen === 0 ? normalized : normalized + '='.repeat(4 - padLen);
+    try {
+      const decoded = Buffer.from(padded, 'base64').toString('utf8');
+      const parsed = parseHeaderLines(decoded);
+      if (Object.keys(parsed).length > 0) return parsed;
+    } catch {
+      // ignore invalid base64
+    }
+  }
+  return {};
+}
+
+/**
+ * 解包 TVBox / JarBridge 本地代理地址（如 `http://127.0.0.1:-1/proxy?do=m3u8&url=...&headers=<base64>`）：
+ * - 不直接对含 `:-1` 的 URL 调用 `new URL()`，先切 `?` 后半段用 `URLSearchParams` 解析
+ * - 提取 `url` 参数替换原始播放地址
+ * - 解码 `headers` 参数（兼容 Base64 / URL-safe Base64 / JSON / `Key: Value` 行格式）
+ */
+export function unwrapLocalProxyUrl(rawUrl: string): {
+  url: string;
+  headers: Record<string, string>;
+} {
+  const trimmed = rawUrl.trim();
+  if (!LOCAL_PROXY_URL_RE.test(trimmed)) {
+    return { url: trimmed, headers: {} };
+  }
+
+  const qIdx = trimmed.indexOf('?');
+  if (qIdx < 0) {
+    return { url: trimmed, headers: {} };
+  }
+
+  const query = trimmed.slice(qIdx + 1);
+  const sp = new URLSearchParams(query);
+
+  let targetUrl = (sp.get('url') || '').trim();
+  if (targetUrl && !/^https?:\/\//i.test(targetUrl)) {
+    try {
+      const decoded = decodeURIComponent(targetUrl).trim();
+      if (/^https?:\/\//i.test(decoded)) {
+        targetUrl = decoded;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const rawHeaders = sp.get('headers');
+  const headers = rawHeaders ? decodeProxyHeadersParam(rawHeaders) : {};
+
+  return {
+    url: /^https?:\/\//i.test(targetUrl) ? targetUrl : trimmed,
+    headers,
+  };
+}
+
 /**
  * 解析 T4 播放接口返回的 `url` 字段：
  * - 字符串：单个播放地址
  * - 数组：成对 `["原画", "https://...", "超清", "https://..."]` 或纯 URL 数组
+ * - 自动解包 `http://127.0.0.1:-1/proxy?...` 本地代理地址并保留解包出的 headers
  */
 export function parseT4PlayQualities(rawUrl: unknown): RawT4Quality[] {
   const qualities: RawT4Quality[] = [];
   const seen = new Set<string>();
 
   const push = (label: string, url: string) => {
-    const u = url.trim();
+    const trimmed = url.trim();
+    if (!/^https?:\/\//i.test(trimmed)) return;
+    const unwrapped = unwrapLocalProxyUrl(trimmed);
+    const u = unwrapped.url;
     if (!/^https?:\/\//i.test(u)) return;
     if (seen.has(u)) return;
     seen.add(u);
-    qualities.push({ label: label.trim() || `画质${qualities.length + 1}`, url: u });
+    const hasHeaders = Object.keys(unwrapped.headers).length > 0;
+    qualities.push({
+      label: label.trim() || `画质${qualities.length + 1}`,
+      url: u,
+      ...(hasHeaders ? { headers: unwrapped.headers } : {}),
+    });
   };
 
   if (typeof rawUrl === 'string') {
@@ -403,23 +511,42 @@ export async function resolveT4Play(
     header?: unknown;
     headers?: unknown;
     parse?: unknown;
+    errMsg?: unknown;
+    msg?: unknown;
+    error?: unknown;
   };
 
   let qualities = parseT4PlayQualities(data?.url);
-  const headers = normalizeT4Headers(data?.header ?? data?.headers);
+  const topHeaders = normalizeT4Headers(data?.header ?? data?.headers);
   const parse = Number(data?.parse ?? 0) || 0;
 
   // 兜底：若上游未返回有效 URL，但原始播放参数本身就是直链 URL
   if (qualities.length === 0 && /^https?:\/\//i.test(id)) {
-    qualities = [{ label: '默认', url: id }];
+    const unwrapped = unwrapLocalProxyUrl(id);
+    const hasHeaders = Object.keys(unwrapped.headers).length > 0;
+    qualities = [
+      {
+        label: '默认',
+        url: unwrapped.url,
+        ...(hasHeaders ? { headers: unwrapped.headers } : {}),
+      },
+    ];
   }
 
   if (qualities.length === 0) {
-    throw new Error('T4 未返回有效播放地址');
+    const pickMsg = (v: unknown): string | undefined =>
+      typeof v === 'string' && v.trim() ? v.trim() : undefined;
+    const upstreamMsg =
+      pickMsg(data?.errMsg) || pickMsg(data?.msg) || pickMsg(data?.error);
+    throw new Error(upstreamMsg || 'T4 未返回有效播放地址');
   }
 
   // 优先选第一个 .m3u8（浏览器兼容性最好），否则选第一档（如原画/超清）
   const preferred = qualities.find((q) => isHlsMediaUrl(q.url)) ?? qualities[0];
+  const headers: Record<string, string> = {
+    ...topHeaders,
+    ...(preferred.headers ?? {}),
+  };
 
   return {
     url: preferred.url,

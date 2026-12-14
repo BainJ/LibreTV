@@ -50,12 +50,13 @@ export async function GET(req: Request) {
 
   try {
     const resolved = await resolveT4Play(sourceUrl, flag, id);
-    const hasCustomHeaders = Object.keys(resolved.headers).length > 0;
 
     const qualities: T4PlayQuality[] = resolved.qualities.map((q) => {
+      const qHeaders = { ...resolved.headers, ...(q.headers ?? {}) };
+      const qHasHeaders = Object.keys(qHeaders).length > 0;
       const isHls = isHlsMediaUrl(q.url);
-      const playUrl = hasCustomHeaders
-        ? buildT4StreamUrl(q.url, resolved.headers, isHls)
+      const playUrl = qHasHeaders
+        ? buildT4StreamUrl(q.url, qHeaders, isHls)
         : q.url;
       return {
         label: q.label,
@@ -64,6 +65,10 @@ export async function GET(req: Request) {
         isNative: !isHls,
       };
     });
+
+    const hasCustomHeaders =
+      Object.keys(resolved.headers).length > 0 ||
+      resolved.qualities.some((q) => q.headers && Object.keys(q.headers).length > 0);
 
     const primary =
       qualities.find((q) => q.directUrl === resolved.url) ?? qualities[0];
@@ -80,9 +85,18 @@ export async function GET(req: Request) {
       headers: { 'Cache-Control': 'no-store' },
     });
   } catch (err) {
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : 'T4 播放解析失败' },
-      { status: 502 }
-    );
+    let sourceHost = 'unknown';
+    try {
+      sourceHost = new URL(sourceUrl).host;
+    } catch {
+      // ignore
+    }
+    const errMsg = err instanceof Error ? err.message : 'T4 播放解析失败';
+    console.warn('[t4/play]', {
+      host: sourceHost,
+      ...(flag ? { flag } : {}),
+      error: errMsg,
+    });
+    return NextResponse.json({ error: errMsg }, { status: 502 });
   }
 }
